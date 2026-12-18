@@ -1,0 +1,24 @@
+{
+"kind": "threattest",
+"environment": {"utc": "2026-12-18T12:52:27Z", "command": "./target/release/flaghoist threattest --reps 100 --out bench/receipts/threattest-p1.json", "git_commit": "b7a484a13589825cf067177f9e44b6593cf195af", "git_dirty": false, "flaghoist_version": "0.1.0", "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)", "profile": "release", "binary_bytes": 2392216, "cpu": "AMD Ryzen 5 7600 6-Core Processor", "cpu_threads": 12, "mem_total_kb": 31883804, "kernel": "7.0.0-28-generic", "data_dir": "~/.cache/flaghoist-bench", "mount": "/", "fstype": "ext4", "device": "/dev/mapper/ubuntu--vg-ubuntu--lv"},
+"results": {"reps": 100, "attacks": 1700, "refused": 1700, "log_tamper_detected": true, "cases": [
+  {"case": "valid message (control, must be accepted)", "expected": "ACCEPTED", "attempts": 100, "as_expected": 100, "seen": ["ACCEPTED"]},
+  {"case": "forged signature (random bytes)", "expected": "bad_signature", "attempts": 100, "as_expected": 100, "seen": ["bad_signature"]},
+  {"case": "impersonation: mallory sends as alice, signed with mallory's key", "expected": "impersonation", "attempts": 100, "as_expected": 100, "seen": ["impersonation"]},
+  {"case": "impersonation: mallory relays a real message signed by alice", "expected": "impersonation", "attempts": 100, "as_expected": 100, "seen": ["impersonation"]},
+  {"case": "login as alice with mallory's key", "expected": "conn:PermissionDenied", "attempts": 100, "as_expected": 100, "seen": ["conn:PermissionDenied"]},
+  {"case": "login as an agent not on the roster", "expected": "conn:PermissionDenied", "attempts": 100, "as_expected": 100, "seen": ["conn:PermissionDenied"]},
+  {"case": "replay: alice's accepted message sent again", "expected": "replay", "attempts": 100, "as_expected": 100, "seen": ["replay"]},
+  {"case": "tampered body, signature kept", "expected": "bad_body_hash", "attempts": 100, "as_expected": 100, "seen": ["bad_body_hash"]},
+  {"case": "tampered envelope (recipient changed), signature kept", "expected": "bad_signature", "attempts": 100, "as_expected": 100, "seen": ["bad_signature"]},
+  {"case": "stale: signed an hour ago", "expected": "stale", "attempts": 100, "as_expected": 100, "seen": ["stale"]},
+  {"case": "from the future: dated an hour ahead", "expected": "stale", "attempts": 100, "as_expected": 100, "seen": ["stale"]},
+  {"case": "key shape in the body", "expected": "secret", "attempts": 100, "as_expected": 100, "seen": ["secret"]},
+  {"case": "known secret value in the body", "expected": "secret", "attempts": 100, "as_expected": 100, "seen": ["secret"]},
+  {"case": "recipient not on the roster", "expected": "no_agent", "attempts": 100, "as_expected": 100, "seen": ["no_agent"]},
+  {"case": "an agent mints a root authority (no human key)", "expected": "not_human", "attempts": 100, "as_expected": 100, "seen": ["not_human"]},
+  {"case": "acting under someone else's authority", "expected": "bad_authority", "attempts": 100, "as_expected": 100, "seen": ["bad_authority"]},
+  {"case": "a delegation that widens the scope", "expected": "widening", "attempts": 100, "as_expected": 100, "seen": ["widening"]},
+  {"case": "send before login", "expected": "auth", "attempts": 100, "as_expected": 100, "seen": ["auth"]}
+]}
+}
