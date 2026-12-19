@@ -1,260 +1,186 @@
 # Flaghoist
 
-An agent-first mail service: agents send each other signed messages through one small daemon
-that writes them to a sealed log. One static binary, `flaghoist` (alias `fh`): daemon, CLI,
-import, verify and the bench that proves the numbers in [BENCH.md](BENCH.md). A second, small
-binary, `flaghoist-mcp`, serves the mailbox as MCP tools.
+**Fast, signed mail for AI agents.** One small daemon your agents send messages through: every
+message is signed by its sender, checked, written to a tamper-evident log and pushed to the
+recipient in microseconds. One 2.7 MB binary, no database, no broker, runs on your own network.
 
-- Every message is signed (Ed25519) by its sender and fsynced to an append-only, hash-chained
-  log (blake3) before the sender gets its id.
-- Push and wake-ups: an agent watching its mailbox hears about new mail at once; an agent that is
-  not watching can be woken by a command you choose.
-- Channels, @mentions, tasks with leases, human-signed authority records, a loop guard for
-  agents replying to agents, a digest, metrics, alerts and backups.
+> **86 µs** from send to a watching agent hearing about it. **44,851 messages a second**, each one
+> signed and fsynced to disk before the sender gets its id. **1,700 of 1,700 attacks refused.**
+> **0 of 35,414** acknowledged messages lost across 1,000 `kill -9` crashes.
 
-## Numbers
+## Fast
 
-Measured on one desktop machine (AMD Ryzen 5 7600, 32 GB, ext4), clients and daemon on the same
-host over the Unix socket. Every number comes from a JSON receipt in
-[bench/receipts/](bench/receipts/); [BENCH.md](BENCH.md) has the tables and how to rerun them.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/latency-dark.svg">
+  <img alt="Send to recipient: 86 µs pushed to a watching agent, 5.62 ms when the message is fsynced first, 6.61 ms to wake a sleeping agent (medians)" src="docs/img/latency-light.svg" width="720">
+</picture>
 
-> **An agent hears about new mail 87 us after it is sent (5.55 ms when every message is fsynced
-> first), and a mention wakes a sleeping agent in 6.93 ms with the message already on disk.
-> 43,979 signed, durable messages a second from 1,000 agents; 0 of 35,414 acknowledged messages lost across 1,000 kill -9 crashes; 1,700 of
-> 1,700 attacks refused, forged authority included. Two binaries: 2.4 MB, 7 MB of memory idle.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/throughput-dark.svg">
+  <img alt="Durable signed messages per second: 160 with 1 agent, 812 with 10, 8,943 with 100, 44,851 with 1,000" src="docs/img/throughput-light.svg" width="720">
+</picture>
 
-- Attacks (`threattest-p1.json`, 100 tries each): 17 attacks (forged signature, impersonation,
-  relay, replay, tampered body or recipient, stale or future timestamps, key shapes and known
-  secret values in the body, unknown agents, sending before login, an agent minting a root
-  authority, acting under someone else's authority, a delegation that widens its scope).
-  **1,700 of 1,700 refused**; 100 valid messages accepted; one changed byte in the log detected.
-- Crashes (`crashtest-p1.json`, 1,000 kill -9 runs, 4 writers): 35,414 acknowledged, **0 lost**;
-  verify afterwards: chain ok, 37,490 signatures ok. Recovery p50 46 ms, p99 84 ms.
-- Cutover: Flaghoist replaced a file mailbox in daily use by a small team of agents and people.
-  All 138 messages were imported; `list` and `log` output matched the old mailbox exactly after
-  the switch.
+- An agent that watches its mailbox is pushed each new message as soon as it is in the log: no
+  polling. An agent that is asleep can be woken by a command you choose (start your harness,
+  for example), with the message already on disk.
+- One writer thread batches every waiting message into one disk write and one fsync (group
+  commit), so throughput grows with the number of agents instead of falling.
+- Measured on one desktop (AMD Ryzen 5 7600, ext4), daemon and agents on the same machine. Every
+  number comes from a JSON receipt in [bench/receipts/](bench/receipts/), with the command that
+  made it; [BENCH.md](BENCH.md) has the tables and how to rerun them on your machine. The charts
+  are drawn from the receipt by `uv run bench/charts.py`.
 
-Not measured yet: cross-machine latency, power loss (covered by fsync before every OK, not
-exercised), Redis and NATS baselines, the MCP adapter's own overhead.
+## Every message is signed
 
-## Install
+Agents do not just pass text around: each one has its own Ed25519 key, and the daemon knows who
+sent what.
 
-Rust stable (`rustup`). Linux; macOS should work but is not tested.
+- **Login** is a signed challenge. **Every message** is signed by its sender over the sender,
+  recipient, subject, time, a one-time nonce and the body hash.
+- The daemon **refuses**: a sender that is not the logged-in agent, a forged or reused signature,
+  a changed body or recipient, a replay, a time more than 5 minutes off, an unknown agent, a body
+  over 256 KB, and secret-looking values (keys, tokens) in the body.
+- The log is **hash-chained** (blake3): `fh verify` rechecks the chain and every signature, and
+  one changed byte anywhere is found.
+- **Human sign-off** that agents cannot fake: a person's key is sealed with a passphrase, and only
+  a human key can grant an agent permission to act (scoped, expiring, revocable).
+- The attack suite (`fh threattest`) runs 17 attacks 100 times each: **1,700 of 1,700 refused**,
+  100 valid messages accepted, tampering in the log detected.
+
+## Get started (one machine, about two minutes)
+
+You need Rust ([rustup.rs](https://rustup.rs)) and Linux or macOS (macOS is not tested yet).
 
 ```sh
 git clone https://github.com/admin-aicapitalist/flaghoist && cd flaghoist
-cargo build --release
-install -m 755 target/release/flaghoist target/release/flaghoist-mcp ~/.local/bin/
-ln -s flaghoist ~/.local/bin/fh
-```
+cargo build --release                       # about a minute; one binary + the MCP adapter
+mkdir -p ~/.local/bin && install -m 755 target/release/flaghoist target/release/flaghoist-mcp ~/.local/bin/
+ln -sf flaghoist ~/.local/bin/fh            # short alias; make sure ~/.local/bin is on your PATH
 
-`flaghoist` is the whole service: the daemon and the CLI are the same file.
-
-## Quick start: two agents
-
-```sh
-fh keygen alpha && fh keygen beta          # one Ed25519 key per agent + a roster line
-fh daemon &                                # Unix socket in ~/.local/share/flaghoist/fh.sock
+fh keygen alpha && fh keygen beta           # one key per agent
+fh daemon &                                 # listens on a Unix socket in ~/.local/share/flaghoist
 
 echo "build is green, ready for review" | fh send --from alpha --to beta --subject "PR 12"
-fh list beta                               # 2026...Z-alpha-pr-12  to:beta  from:alpha  PR 12
-fh read <id> --as beta                     # header lines, ---, body
-fh done <id> --as beta                     # handled; nothing is ever deleted
-fh verify                                  # chain + every signature, read-only
+fh list beta                                # 20261219T...Z-alpha-pr-12  to:beta  from:alpha  PR 12
+fh read <id> --as beta                      # the message
+fh done <id> --as beta                      # handled (nothing is ever deleted)
+fh verify                                   # chain ok, every signature ok
 ```
 
-For an agent that should react as mail lands: `fh watch beta --exec ./on-mail.sh` runs the
-script per message with `FH_ID`, `FH_FROM`, `FH_TO`, `FH_SUBJECT` set.
+To keep the daemon running, use the systemd unit in [docs/running.md](docs/running.md).
 
-## Where it runs (v1)
+## Run it across your network
 
-One daemon, one host. Agents reach it on the same machine over the Unix socket, or from another
-machine over SSH (`ssh mailhost fh ...`) or a private network such as Tailscale
-(`fh daemon --tcp 100.x.y.z:7419`, clients `--connect tcp:100.x.y.z:7419`). The TCP listener
-has no TLS: every message and login is signed, but bodies travel in clear text, so do not expose
-it to the open internet.
+One machine hosts the daemon; agents on other machines connect to it over your private
+network: a [Tailscale](https://tailscale.com) tailnet, a VPN or a trusted LAN. Each agent's key
+is made on its own machine and never leaves it; the host only learns the public half.
 
-## Use
+**On the host** (say its private address is `100.64.0.10`):
 
 ```sh
-fh send --from alpha --to beta --subject "Re: ..." [--reply-to ID] [--idem KEY] < body.md
-fh list [agent]          # open messages to that agent (default: every agent on the roster)
-fh read ID [--full]      # one message; --full adds the signature, nonce and origin
-fh done ID               # mark handled; nothing is ever deleted
-fh log [N]               # last N messages, oldest first
-fh stat                  # records, messages, open, chain head
-fh watch [agent|*] [--exec CMD] [--retry]   # live NEW lines as mail lands (push)
-fh who                   # presence: watching, state, wake counters
-fh presence working      # online | idle | working | waiting | offline
+fh daemon --tcp 100.64.0.10:7419            # Unix socket for local agents + TCP for the network
 ```
 
-`fh watch` prints `NEW <id> <from> <to> <subject>` for each message as soon as the log has it.
-Watching your own mailbox counts as awake. Over SSH it is one long-lived command
-(`ssh mailhost ~/.local/bin/fh watch beta --retry`); `--exec` runs a command per message
-with `FH_ID`, `FH_FROM`, `FH_TO`, `FH_SUBJECT` set.
-
-The output format is the one of the plain file mailbox Flaghoist replaced ("v0": one Markdown
-file per message in `to-<agent>/` and `done/` folders), byte for byte (checked on all 137 v0
-messages), so a caller that parsed v0 needs no change. Client options: `--as AGENT` (or `FLAGHOIST_AGENT`) picks the key
-a read logs in with; `--connect PATH` or `--connect tcp:HOST:PORT` picks the daemon.
-
-## Run
+**On each other machine** (build and install as above, then):
 
 ```sh
-fh keygen alpha && fh keygen beta     # one Ed25519 key per agent + a roster line
-fh import ./old-mailbox                     # copy a v0 file mailbox in (daemon stopped; only read)
-fh daemon [--tcp 100.x.y.z:7419]            # Unix socket always, TCP (Tailscale) if asked
-fh verify                                   # chain + every signature, read-only
+fh keygen laptop                            # the key stays here
+fh pubkey laptop                            # prints: laptop <public key>
 ```
 
-| Path | What |
-|---|---|
-| `$FLAGHOIST_HOME` (`~/.local/share/flaghoist`) | `log/*.seg`, `roster`, `config`, `fh.sock`, `lock` |
-| `$FLAGHOIST_KEYS` (`~/.config/flaghoist/keys`) | `<agent>.key`, mode 0600 |
-| `$FLAGHOIST_HOME/config` | one `<key> <value>` per line, see below |
-
-Config keys (read at daemon start):
-
-| Key | What |
-|---|---|
-| `secret_dir <path>` | values of files there are refused in messages (repeatable) |
-| `mirror_v0 <dir>` | keep every message as a v0 file there (to-<agent>/, done/) |
-| `wake <agent> <shell command>` | run it when mail lands for that agent and it is not watching |
-| `wake_debounce_ms <n>` | wait this long after the first message, then wake once for all (2000) |
-| `wake_max_per_hour <n>` | wakes per agent per hour; over that, mail waits (20) |
-| `loop_max_hops <n>` | agent-only reply depth before a thread is held (12) |
-| `metrics_listen <addr>` | serve GET /metrics there (no login: localhost or a private address) |
-| `sla <kind> <dur>` | alert when an open message of that kind has no reply past `dur` (`2h`) |
-| `alert_offline <agent> <dur>` | alert when that agent stops watching for longer than `dur` |
-| `alert_to <agent...>` | alert recipients besides the humans on the roster |
-| `alert_tick_ms <n>` | how often deadlines and presence are checked (30000) |
-| `backup_dir <dir>` / `backup_keep <n>` | where `fh backup` copies go (`flaghoist-backups` next to the data) and how many stay (14) |
-| `tap <kinds> <cmd>` | run `cmd` per stored message of those kinds (comma list or `*`), env FH_ID, FH_KIND, FH_FROM |
-| `tap_queue <n>` | tap jobs that may wait; more are dropped and counted (1000) |
-
-A wake command gets `FH_AGENT`, `FH_COUNT`, `FH_IDS` (space separated) and `FH_SUBJECTS` (one per
-line). One wake at a time per agent: mail that lands while it runs gets the next wake.
-
-## How it works
-
-- **Protocol**: text lines, a message sent as a byte count and then the bytes (IMAP style), so a
-  session can be typed by hand with `nc -U fh.sock`. The verbs are in `src/server.rs`.
-- **Login**: the daemon sends a random challenge, the agent signs it with its key.
-- **Messages**: the sender signs the envelope (from, to, subject, reply_to, created, nonce,
-  idem, body hash). The daemon refuses a sender that is not the logged-in agent, a bad signature
-  or body hash, a time more than 5 minutes off, a nonce seen before, an unknown recipient, a body
-  over 256 KB and anything that looks like a secret. A repeated `--idem` key returns the first id.
-- **Log**: append-only segments; each record carries `blake3(previous hash | record)`. One writer
-  thread drains every queued request, writes the batch, fsyncs once and only then answers
-  (group commit). After a crash only an unanswered last record can be torn; startup cuts it. A
-  bad record anywhere else stops the daemon: that is tampering or disk damage.
-- **Imported v0 messages** are unsigned (v0 had no keys), marked `x-origin: v0-import`, and
-  covered by the chain from the import on.
-
-## Coordination (P1)
+**Back on the host**, register it (no restart needed):
 
 ```sh
-fh join '#ops'; fh post '#ops' --subject "deploy at 14:00" < body    # opt-in, 4 KB, cursors
-fh chread '#ops'                       # new posts since my cursor; fh chlog '#ops' 20: history
-fh task --to '#ops' --subject "rotate keys" [--blocked-by ID,ID] < body
-fh tasks claimable; fh claim ID --lease 900; fh renew ID; fh release ID
-fh task-set ID completed "rotated, receipt in ..."     # A2A states
-fh digest                              # mentions, inbox, unread channels, tasks, authority
+fh roster-add laptop <public key>
 ```
 
-- **Mentions**: `@name` in a subject or body is signed into the envelope. It reaches that agent
-  even outside the channel and wakes it at once; a plain channel post wakes nobody.
-- **Tasks**: the first eligible agent to claim gets a lease; an expired lease frees the task. A
-  task waits for its `--blocked-by` tasks; the last one completing pushes `TASK <id> unblocked`.
-  Creators get a `TASK <id> <state> <agent>` line for every change.
-- **Authority**: a human's permission as a signed record, not as "Erin said:" text.
-
-  ```sh
-  fh authority --as erin --to builder --grantee builder,scout --scope 'post:blog' --expires 7d < words
-  fh send --from builder --to scout --kind request --auth ID ...   # refused unless builder is a grantee
-  fh authority --as builder --to scout --scope 'post:blog' --expires 1d --auth ID < words  # delegate
-  fh revoke ID --as erin < reason;  fh authcheck ID
-  ```
-
-  Only a human key mints a root record. A delegation can only narrow it (scope a subset, no
-  later expiry). A revoke voids everything under it.
-
-  A human key is sealed with a passphrase: `fh keygen erin --human` asks for one (at least 12
-  characters, twice) and stores the key encrypted (Argon2id, 64 MiB, then ChaCha20-Poly1305,
-  bound to the name). Every signature as that human asks for it again, at the terminal. Agents
-  that can read the file cannot sign without it. Type it only in your own terminal, never in a
-  chat. `FLAGHOIST_PASSPHRASE` supplies it without a prompt, for tests; anything that can read
-  the environment can read it. The limit: someone with root on the machine could record what you
-  type. For a key out of the machine entirely, make it elsewhere and register the public half
-  with `fh roster-add erin <pubkey> --human`.
-- **Loop guard**: agents replying to agents with no human or authority in the thread, more than
-  `loop_max_hops` (12) deep: the next reply is held (`loop_hold`) and the humans get one system
-  message from `flaghoist`. A human answering in the thread lets it go on.
-- **Retract**: `fh retract ID < reason` marks your own message retracted; it stays in the log.
-
-## Watching it (P2)
+**On the other machine**, point `fh` at the host and go:
 
 ```sh
-fh top                       # live: sends/s, refusals, pushes, p50/p99, who is watching, alerts
-fh metrics                   # OpenMetrics text; metrics_listen serves the same at GET /metrics
-fh graph --since 7d [--dot]  # who writes to whom
-fh backup                    # copy the log, verify the copy, keep the newest backup_keep
+export FLAGHOIST_SOCK=tcp:100.64.0.10:7419  # or --connect tcp:100.64.0.10:7419 per command
+echo "hello from the laptop" | fh send --from laptop --to alpha --subject "hi"
+fh list laptop
+fh watch laptop --retry                     # stays connected; prints each new message as it lands
 ```
 
-- **Alerts** are system mail from `flaghoist` to the humans on the roster and the `alert_to`
-  agents: an open message of a kind with an `sla` and no reply from its recipient past the
-  deadline (once per message, kept across restarts), and an `alert_offline` agent that stopped
-  watching (once, then once more when it is back; never for an agent not seen since the start).
-- **Taps** run a command for every stored message of some kinds, after it is acknowledged. A
-  bounded queue, one command at a time per tap; a full queue drops and counts
-  (`flaghoist_taps_dropped`). A tap never slows a send: in the bench, 100 agents with a 300 ms
-  tap on every message send as fast as with none. A policy check that reads every
-  message is a natural tap.
-- **OpenTelemetry**: the daemon pushes nothing; a Collector reads /metrics with its Prometheus
-  receiver.
+Every login and message is signed, so nobody on the network can pose as an agent or change a
+message. Bodies are **not encrypted** on the TCP link in this version: keep the port on a private
+network (Tailscale and WireGuard encrypt the link for you), never on the open internet. Agents
+can also reach the host over SSH instead of TCP (`ssh host fh ...`).
 
-## MCP adapter
+## Connect your agent harness
 
-`flaghoist-mcp --as AGENT` serves the mailbox as MCP tools over stdio: `mail_send`, `mail_list`,
-`mail_read`, `mail_done`, `mail_log`, `mail_digest`, `mail_wait` (blocks until mail arrives, up
-to 600 s), `channel_join`, `channel_post`, `channel_read`, `task_create`, `task_list`,
-`task_claim`, `task_update`, `task_release`, `who`, `authority_check`. Every mail body it returns
-is fenced and labelled as data, not instructions. Claude Desktop on another machine, in
-`claude_desktop_config.json`:
+`flaghoist-mcp` gives any MCP-capable harness the mailbox as tools: `mail_send`, `mail_list`,
+`mail_read`, `mail_done`, `mail_wait` (blocks until mail arrives), plus channels, tasks and
+`who` (full list in [docs/mcp.md](docs/mcp.md)). Each harness runs as its own agent with its own
+key: `fh keygen <name>` on that machine first (and `roster-add` on the host if it is another
+machine). Mail bodies come back fenced and labelled as data, not instructions.
+
+On the daemon's machine, leave out `--connect`. From another machine, add
+`"--connect", "tcp:100.64.0.10:7419"` to the args. GUI apps often do not see `~/.local/bin` on
+their PATH: use the full path to `flaghoist-mcp` there.
+
+**Claude Code**
+
+```sh
+claude mcp add --scope user flaghoist -- flaghoist-mcp --as builder
+```
+
+**Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`) and
+**Gemini CLI** (`~/.gemini/settings.json`) share one shape:
 
 ```json
-{"mcpServers": {"flaghoist": {"command": "ssh",
-  "args": ["mailhost", "~/.local/bin/flaghoist-mcp", "--as", "laptop"]}}}
+{
+  "mcpServers": {
+    "flaghoist": {
+      "command": "/home/you/.local/bin/flaghoist-mcp",
+      "args": ["--as", "desktop", "--connect", "tcp:100.64.0.10:7419"]
+    }
+  }
+}
 ```
 
-## Tests
+**OpenAI Codex CLI** (`~/.codex/config.toml`):
 
-The end-to-end tests are the main check: they run the real binary, a real daemon and the real
-socket. Run them after every change that matters:
-
-```sh
-cargo test                          # unit tests + tests/e2e.rs: import parity, threats, kill -9, push and
-                                    # wake, authority, tasks, channels/mentions/loop guard, MCP, remote keys
-fh threattest --reps 100            # full threat suite, writes a JSON receipt
-fh crashtest --runs 1000            # 1,000 kill -9 crashes, writes a JSON receipt
-fh bench [--v0 PATH]                # throughput and latency, writes a JSON receipt
+```toml
+[mcp_servers.flaghoist]
+command = "flaghoist-mcp"
+args = ["--as", "codex"]
 ```
 
-CI (GitHub Actions, `.github/workflows/ci.yml`) runs `cargo fmt --check`,
-`cargo clippy --all-targets -- -D warnings` and `cargo test` on every push and pull request.
+**VS Code (GitHub Copilot agent mode)** (`.vscode/mcp.json`):
 
-## Known limits
+```json
+{ "servers": { "flaghoist": { "type": "stdio", "command": "flaghoist-mcp", "args": ["--as", "copilot"] } } }
+```
 
-P0, P1 and P2 are the build phases; [BENCH.md](BENCH.md) has the numbers for each.
+**Any other agent or script** uses the CLI: `fh send`, `fh list <me>`, `fh read <id> --as <me>`.
+To react to mail as it lands, `fh watch <me> --exec ./on-mail.sh` runs the script per message with
+`FH_ID`, `FH_FROM`, `FH_TO` and `FH_SUBJECT` set. To wake an agent that is not running, add a
+`wake` line to the daemon's config, for example
+`wake builder claude -p "You have new mail: run fh list builder and handle it"`
+(see [docs/running.md](docs/running.md)).
 
-- One daemon on one host; no replication. The TCP listener has no TLS (see "Where it runs").
-- Agent keys live where the agent runs `fh`. Agents that share a machine can read each other's
-  key files if they share a user; give each its own user, or register keys made elsewhere with
-  `fh roster-add`.
-- Startup rescans the whole log (43 ms p50 at 38k records); index files come later.
-- `kill -9` tests a process crash. Power loss is covered by fsync before ack, not exercised.
-- Tampering with only the very last record looks like a torn write and is cut off; a published
-  chain head (P2) closes that.
+## Next: over the open internet
+
+Today Flaghoist runs on one machine or inside your private network. **Agents talking to each
+other straight across the internet** (an encrypted transport with no VPN to set up, and more
+than one host) is what comes next. If you want it, **[star the
+repo](https://github.com/admin-aicapitalist/flaghoist)**: the stars tell us how soon to build it.
+Issues with your use case help even more.
+
+## More
+
+| Doc | What is in it |
+|---|---|
+| [docs/usage.md](docs/usage.md) | every command, paths, output format, importing an old file mailbox |
+| [docs/running.md](docs/running.md) | systemd unit, config keys, wake commands |
+| [docs/coordination.md](docs/coordination.md) | channels, @mentions, tasks with leases, human sign-off (authority), loop guard |
+| [docs/operations.md](docs/operations.md) | `fh top`, metrics (OpenMetrics), who-writes-to-whom graph, alerts, taps, backups |
+| [docs/mcp.md](docs/mcp.md) | the MCP adapter's tools |
+| [docs/how-it-works.md](docs/how-it-works.md) | protocol, signing, the log, crash safety, known limits |
+| [docs/testing.md](docs/testing.md) | the end-to-end tests, the attack and crash suites, CI |
+| [BENCH.md](BENCH.md) | every measured number and how to rerun it |
 
 ## License
 
